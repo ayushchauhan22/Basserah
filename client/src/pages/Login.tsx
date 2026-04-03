@@ -47,7 +47,7 @@ export default function Login() {
     },
   });
 
-  const validateForm = () => {
+  const validateForm = () => {                
     const newErrors: { identifier?: string; password?: string } = {};
 
     if (!identifier) {
