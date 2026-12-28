@@ -13,7 +13,7 @@ import path from "path";
 const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
-// Photos uploaded by users
+// Photos that came with the project. Newer ones are in the database, see images.ts
 for (const folder of ["rooms", "roomrequests"]) {
   app.use(`/${folder}`, express.static(path.join(process.cwd(), "client/public", folder)));
 }

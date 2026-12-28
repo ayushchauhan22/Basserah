@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/contexts/AuthContext";
+import { shrinkImage } from "@/lib/shrinkImage";
 import { Upload, X } from "lucide-react";
 
 const AMENITIES = [
@@ -98,9 +99,9 @@ export default function AddRoom() {
       formDataToSend.append("gender", formData.gender);
       formDataToSend.append("amenities", JSON.stringify(formData.amenities));
 
-      images.forEach((image, index) => {
-        formDataToSend.append(`images`, image);
-      });
+      for (const image of images) {
+        formDataToSend.append("images", await shrinkImage(image), image.name);
+      }
 
       const endpoint = user?.role === 'owner' ? "/api/roomrequests" : "/api/rooms";
       const response = await fetch(endpoint, {
@@ -112,7 +113,8 @@ export default function AddRoom() {
       });
 
       if (!response.ok) {
-        throw new Error("Failed to create room");
+        const { message } = await response.json().catch(() => ({ message: "" }));
+        throw new Error(message || "Failed to add room. Please try again.");
       }
 
       toast({
@@ -124,10 +126,10 @@ export default function AddRoom() {
 
       // Redirect to home page instead of refresh
       setLocation("/");
-    } catch (error) {
+    } catch (error: any) {
       toast({
         title: "Error",
-        description: "Failed to add room. Please try again.",
+        description: error.message,
         variant: "destructive",
       });
     } finally {

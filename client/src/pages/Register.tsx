@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { useToast } from "@/hooks/use-toast";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useAuth } from "@/contexts/AuthContext";
 import { UserPlus, ArrowLeft, RefreshCw } from "lucide-react";
@@ -26,7 +26,10 @@ export default function Register() {
 
   const [step, setStep] = useState<'form' | 'otp'>('form');
   const [sessionId, setSessionId] = useState<string>('');
-  const [requiresEmailOTP, setRequiresEmailOTP] = useState(false);
+
+  // Whether the server can e-mail a code. If not, sign-up finishes directly and the email stays optional.
+  const { data: options } = useQuery<{ emailCode: boolean }>({ queryKey: ["/api/auth/signup-options"] });
+  const emailCode = options?.emailCode ?? false;
 
   const [formData, setFormData] = useState({
     name: "",
@@ -37,10 +40,7 @@ export default function Register() {
     role: "tenant" as 'owner' | 'tenant',
   });
 
-  const [otpData, setOtpData] = useState({
-    phoneOTP: "",
-    emailOTP: "",
-  });
+  const [code, setCode] = useState("");
 
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -65,30 +65,25 @@ export default function Register() {
         return;
       }
       setSessionId(data.sessionId);
-      setRequiresEmailOTP(data.requiresEmailOTP);
       setStep('otp');
+      window.scrollTo(0, 0);
       toast({
-        title: "OTP sent!",
-        description: `Please check your ${data.requiresEmailOTP ? 'phone and email' : 'phone'} for the verification code.`,
+        title: "Code sent!",
+        description: `Please check ${formData.email} for the verification code.`,
       });
     },
     onError: (error: any) => {
       toast({
         variant: "destructive",
-        title: "Failed to send OTP",
+        title: "Sign-up failed",
         description: error.message || "Something went wrong. Please try again.",
       });
     },
   });
 
   const verifyOTPMutation = useMutation({
-    mutationFn: async (data: { phoneOTP: string; emailOTP?: string }) => {
-      // Use our custom OTP verification API
-      const response = await apiRequest("POST", "/api/auth/verify-otp", {
-        sessionId,
-        phoneOTP: data.phoneOTP,
-        emailOTP: data.emailOTP,
-      });
+    mutationFn: async () => {
+      const response = await apiRequest("POST", "/api/auth/verify-otp", { sessionId, code });
       return await response.json();
     },
     onSuccess: (data: any) => {
@@ -100,33 +95,24 @@ export default function Register() {
       setLocation("/");
     },
     onError: (error: any) => {
+      setCode("");
       toast({
         variant: "destructive",
         title: "Verification failed",
-        description: error.message || "Invalid OTP. Please try again.",
+        description: error.message || "Invalid code. Please try again.",
       });
     },
   });
 
   const resendOTPMutation = useMutation({
-    mutationFn: async (data: { type: 'phone' | 'email' }) => {
-      // Use our custom resend OTP API
-      const response = await apiRequest("POST", "/api/auth/resend-otp", {
-        sessionId,
-        type: data.type,
-      });
-      return await response.json();
-    },
-    onSuccess: (data: any, variables) => {
-      toast({
-        title: "OTP resent!",
-        description: `New OTP sent to your ${variables.type}.`,
-      });
+    mutationFn: () => apiRequest("POST", "/api/auth/resend-otp", { sessionId }),
+    onSuccess: () => {
+      toast({ title: "Code sent!", description: `New code sent to ${formData.email}.` });
     },
     onError: (error: any) => {
       toast({
         variant: "destructive",
-        title: "Failed to resend OTP",
+        title: "Failed to send a new code",
         description: error.message || "Something went wrong. Please try again.",
       });
     },
@@ -139,7 +125,9 @@ export default function Register() {
       newErrors.name = "Name is required";
     }
 
-    if (formData.email && !/\S+@\S+\.\S+/.test(formData.email)) {
+    if (!formData.email && emailCode) {
+      newErrors.email = "Email is required, we send your code there";
+    } else if (formData.email && !/\S+@\S+\.\S+/.test(formData.email)) {
       newErrors.email = "Please enter a valid email address";
     }
 
@@ -180,30 +168,15 @@ export default function Register() {
 
   const handleOTPSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!otpData.phoneOTP || (requiresEmailOTP && !otpData.emailOTP)) {
-      toast({
-        variant: "destructive",
-        title: "OTP required",
-        description: "Please enter all required OTP codes.",
-      });
-      return;
+    if (code.length === 6) {
+      verifyOTPMutation.mutate();
     }
-
-    verifyOTPMutation.mutate({
-      phoneOTP: otpData.phoneOTP,
-      emailOTP: requiresEmailOTP ? otpData.emailOTP : undefined,
-    });
-  };
-
-  const handleResendOTP = (type: 'phone' | 'email') => {
-    resendOTPMutation.mutate({ type });
   };
 
   const handleBackToForm = () => {
     setStep('form');
     setSessionId('');
-    setRequiresEmailOTP(false);
-    setOtpData({ phoneOTP: "", emailOTP: "" });
+    setCode("");
   };
 
   const handleChange = (field: string, value: string) => {
@@ -225,7 +198,7 @@ export default function Register() {
           <CardDescription>
             {step === 'form'
               ? 'Join Baseraa and find your perfect home'
-              : 'Enter the verification codes sent to your phone and email'
+              : `Enter the code we sent to ${formData.email}. It works for 5 minutes.`
             }
           </CardDescription>
         </CardHeader>
@@ -251,7 +224,7 @@ export default function Register() {
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="email">Email (Optional)</Label>
+              <Label htmlFor="email">{emailCode ? "Email" : "Email (Optional)"}</Label>
               <Input
                 id="email"
                 type="email"
@@ -348,25 +321,18 @@ export default function Register() {
               disabled={sendOTPMutation.isPending}
               data-testid="button-submit"
             >
-              {sendOTPMutation.isPending ? "Sending OTP..." : "Send Verification Code"}
+              {sendOTPMutation.isPending ? "Please wait..." : emailCode ? "Send Verification Code" : "Create Account"}
             </Button>
           </form>
           ) : (
             <form onSubmit={handleOTPSubmit} className="space-y-4">
               <div className="space-y-2">
-                <Label htmlFor="phoneOTP">Phone Verification Code</Label>
-                <InputOTP
-                  maxLength={6}
-                  value={otpData.phoneOTP}
-                  onChange={(value) => setOtpData(prev => ({ ...prev, phoneOTP: value }))}
-                >
+                <Label htmlFor="code">Verification Code</Label>
+                <InputOTP id="code" maxLength={6} value={code} onChange={setCode} autoFocus>
                   <InputOTPGroup>
-                    <InputOTPSlot index={0} />
-                    <InputOTPSlot index={1} />
-                    <InputOTPSlot index={2} />
-                    <InputOTPSlot index={3} />
-                    <InputOTPSlot index={4} />
-                    <InputOTPSlot index={5} />
+                    {[0, 1, 2, 3, 4, 5].map((index) => (
+                      <InputOTPSlot key={index} index={index} />
+                    ))}
                   </InputOTPGroup>
                 </InputOTP>
                 <div className="flex justify-end">
@@ -374,48 +340,15 @@ export default function Register() {
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={() => handleResendOTP('phone')}
+                    onClick={() => resendOTPMutation.mutate()}
                     disabled={resendOTPMutation.isPending}
                     className="text-xs"
                   >
                     <RefreshCw className="w-3 h-3 mr-1" />
-                    Resend
+                    Send a new code
                   </Button>
                 </div>
               </div>
-
-              {requiresEmailOTP && (
-                <div className="space-y-2">
-                  <Label htmlFor="emailOTP">Email Verification Code</Label>
-                  <InputOTP
-                    maxLength={6}
-                    value={otpData.emailOTP}
-                    onChange={(value) => setOtpData(prev => ({ ...prev, emailOTP: value }))}
-                  >
-                    <InputOTPGroup>
-                      <InputOTPSlot index={0} />
-                      <InputOTPSlot index={1} />
-                      <InputOTPSlot index={2} />
-                      <InputOTPSlot index={3} />
-                      <InputOTPSlot index={4} />
-                      <InputOTPSlot index={5} />
-                    </InputOTPGroup>
-                  </InputOTP>
-                  <div className="flex justify-end">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleResendOTP('email')}
-                      disabled={resendOTPMutation.isPending}
-                      className="text-xs"
-                    >
-                      <RefreshCw className="w-3 h-3 mr-1" />
-                      Resend
-                    </Button>
-                  </div>
-                </div>
-              )}
 
               <div className="flex gap-2">
                 <Button
@@ -430,7 +363,7 @@ export default function Register() {
                 <Button
                   type="submit"
                   className="flex-1"
-                  disabled={verifyOTPMutation.isPending}
+                  disabled={verifyOTPMutation.isPending || code.length < 6}
                 >
                   {verifyOTPMutation.isPending ? "Verifying..." : "Verify & Create Account"}
                 </Button>

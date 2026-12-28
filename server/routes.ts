@@ -3,48 +3,50 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import multer from "multer";
-import path from "path";
-import fs from "fs";
-import { randomUUID } from "crypto";
+import { randomInt, randomUUID } from "crypto";
 
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { verifyFirebaseToken } from "./lib/firebase-admin";
+import type { User } from "@shared/schema";
+import { canSendMail, sendCode } from "./mail";
+import { deleteImages, saveImages, serveImage } from "./images";
 
-// Temporary OTP storage (in production, use Redis or database)
-const otpStorage = new Map<string, { otp: string; expires: number; userData: any }>();
-const otpExpiryTime = 5 * 60 * 1000; // 5 minutes
+// Sign-ups waiting for the code that was sent by e-mail. They are lost on a restart, then people just start again.
+type PendingSignup = {
+  code: string;
+  expires: number;
+  sentAt: number;
+  triesLeft: number;
+  user: { name: string; email: string; phone: string; password: string; role: 'owner' | 'tenant' };
+};
+const pendingSignups = new Map<string, PendingSignup>();
+const CODE_LIFETIME = 5 * 60 * 1000;
+const RESEND_AFTER = 60 * 1000;
+const MAX_PENDING = 50; // keeps strangers from using up the daily e-mail allowance
 
-// Generate 6-digit OTP
-function generateOTP(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-}
+const newCode = () => randomInt(100000, 1000000).toString();
 
-// SMS service using Firebase (built-in SMS verification)
-async function sendSMS(phone: string, otp: string): Promise<void> {
-  console.log('ℹ️  SMS handled by Firebase Authentication');
-}
-
-// Email service using nodemailer
-async function sendEmail(email: string, otp: string): Promise<void> {
-  const { sendOTPEmail } = await import("./emailService");
-  await sendOTPEmail(email, otp);
+function removeExpiredSignups() {
+  pendingSignups.forEach((signup, id) => {
+    if (Date.now() > signup.expires) pendingSignups.delete(id);
+  });
 }
 
 // Only these two can be chosen at sign-up. Admins are added with "npm run seed".
-const signupRole = (role: unknown) => (role === 'owner' ? 'owner' : 'tenant');
-
-// Codes need an e-mail/SMS provider. Without one nobody would receive a code, so sign-up finishes directly.
-const OTP_ENABLED = process.env.OTP_ENABLED === 'true';
+const signupRole = (role: unknown): 'owner' | 'tenant' => (role === 'owner' ? 'owner' : 'tenant');
 
 const JWT_SECRET = process.env.SESSION_SECRET || process.env.JWT_SECRET;
 if (!JWT_SECRET) {
   throw new Error("SESSION_SECRET or JWT_SECRET environment variable is required for authentication");
 }
 
-interface AuthRequest extends Express.Request {
-  userId?: string;
-}
+// What the browser gets after a sign-up or login. Never the password.
+const publicUser = (user: User) => ({ id: user.id, email: user.email, phone: user.phone, name: user.name, role: user.role });
+const loginResponse = (user: User) => ({
+  token: jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" }),
+  user: publicUser(user),
+});
 
 const authMiddleware = (req: any, res: any, next: any) => {
   const token = req.headers.authorization?.replace("Bearer ", "");
@@ -85,33 +87,22 @@ const adminMiddleware = async (req: any, res: any, next: any) => {
   }
 };
 
-  // Configure multer for image uploads
-  const multerStorage = multer.diskStorage({
-    destination: (req, file, cb) => {
-      const roomId = req.body.roomId || 'temp';
-      const uploadPath = path.join(process.cwd(), 'client/public/rooms', roomId);
-      fs.mkdirSync(uploadPath, { recursive: true });
-      cb(null, uploadPath);
-    },
-    filename: (req, file, cb) => {
-      const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-      cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
-    }
-  });
+// Photos are checked and stored by saveImages. The website shrinks them first, so 2 MB is plenty.
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024 },
+});
 
-  const upload = multer({
-    storage: multerStorage,
-    limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
-    fileFilter: (req, file, cb) => {
-      if (file.mimetype.startsWith('image/')) {
-        cb(null, true);
-      } else {
-        cb(new Error('Only image files are allowed!'));
-      }
-    }
+const uploadImages = (req: any, res: any, next: any) =>
+  upload.array('images', 6)(req, res, (error: any) => {
+    if (!error) return next();
+    const message = error.code === 'LIMIT_FILE_SIZE' ? "Each photo can be at most 2 MB" : "Please upload between 3 and 6 images";
+    res.status(400).json({ message });
   });
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  app.get(["/rooms/:id/:file", "/roomrequests/:id/:file"], serveImage);
+
   // Check and sync Firebase user with local database
   app.post("/api/auth/check-user", async (req, res) => {
     try {
@@ -162,7 +153,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Send OTP for registration
+  // Who is logged in: lets the website keep a login after a reload
+  app.get("/api/auth/me", authMiddleware, async (req: any, res) => {
+    try {
+      const user = await storage.getUser(req.userId);
+      if (!user) {
+        return res.status(401).json({ message: "This account no longer exists" });
+      }
+      res.json(publicUser(user));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message || "Failed to load the account" });
+    }
+  });
+
+  app.get("/api/auth/signup-options", (_req, res) => {
+    res.json({ emailCode: canSendMail() });
+  });
+
+  // Sign up. With a mail service the account is created after the e-mailed code, otherwise directly.
   app.post("/api/auth/send-otp", async (req, res) => {
     try {
       const { name, email, phone, password, role } = req.body;
@@ -170,6 +178,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Validate required fields
       if (!name || !phone || !password) {
         return res.status(400).json({ message: "Name, phone, and password are required" });
+      }
+      if ([name, phone, password, email || ""].some((value) => typeof value !== "string")) {
+        return res.status(400).json({ message: "Invalid sign-up data" });
       }
 
       // Validate phone format (basic validation)
@@ -179,8 +190,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       // Validate email if provided
-      if (email && !/\S+@\S+\.\S+/.test(email)) {
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return res.status(400).json({ message: "Invalid email format" });
+      }
+      if (!email && canSendMail()) {
+        return res.status(400).json({ message: "Please enter your email, we send your code there" });
       }
 
       // Check if phone already exists
@@ -197,195 +211,85 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      if (!OTP_ENABLED) {
-        const user = await storage.createUser({
-          name,
-          phone,
-          ...(email ? { email } : {}),
-          password: await bcrypt.hash(password, 10),
-          role: signupRole(role),
-        } as any);
-        const token = jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" });
-        return res.json({
-          token,
-          user: { id: user.id, email: user.email, phone: user.phone, name: user.name, role: user.role },
-        });
+      const newUser = { name, email, phone, password: await bcrypt.hash(password, 10), role: signupRole(role) };
+
+      if (!canSendMail()) {
+        const user = await storage.createUser(newUser as any);
+        return res.json(loginResponse(user));
       }
 
-      // Generate OTPs
-      const phoneOTP = generateOTP();
-      const emailOTP = email ? generateOTP() : null;
+      removeExpiredSignups();
+      const sameEmail = Array.from(pendingSignups.entries()).find(([, signup]) => signup.user.email === email);
+      if (sameEmail && Date.now() - sameEmail[1].sentAt < RESEND_AFTER) {
+        return res.status(429).json({ message: "We just sent a code to this email. Please wait a minute." });
+      }
+      if (pendingSignups.size >= MAX_PENDING) {
+        return res.status(429).json({ message: "Too many people are signing up right now. Please try again in a few minutes." });
+      }
 
-      // Store temporary data
       const sessionId = randomUUID();
-      otpStorage.set(sessionId, {
-        otp: phoneOTP,
-        expires: Date.now() + otpExpiryTime,
-        userData: { name, email, phone, password, role: signupRole(role) }
-      });
-
-      // Send OTPs
-      await sendSMS(phone, phoneOTP);
-      if (email && emailOTP) {
-        await sendEmail(email, emailOTP);
-        otpStorage.set(`${sessionId}_email`, {
-          otp: emailOTP,
-          expires: Date.now() + otpExpiryTime,
-          userData: null
-        });
+      const code = newCode();
+      const now = Date.now();
+      if (sameEmail) pendingSignups.delete(sameEmail[0]);
+      pendingSignups.set(sessionId, { code, expires: now + CODE_LIFETIME, sentAt: now, triesLeft: 5, user: newUser });
+      try {
+        await sendCode(email, code);
+      } catch (error) {
+        pendingSignups.delete(sessionId);
+        throw error;
       }
 
-      res.json({
-        sessionId,
-        message: "OTP sent successfully",
-        requiresEmailOTP: !!email
-      });
+      res.json({ sessionId, message: "Code sent" });
     } catch (error: any) {
-      res.status(400).json({ message: error.message || "Failed to send OTP" });
+      res.status(400).json({ message: error.message || "Sign-up failed" });
     }
   });
 
-  // Verify OTP and complete registration
+  // Check the code and create the account
   app.post("/api/auth/verify-otp", async (req, res) => {
     try {
-      const { sessionId, phoneOTP, emailOTP } = req.body;
+      const { sessionId, code } = req.body;
+      const signup = pendingSignups.get(sessionId);
 
-      const sessionData = otpStorage.get(sessionId);
-
-      if (!sessionData || Date.now() > sessionData.expires) {
-        console.log('Session expired or not found');
-        return res.status(400).json({ message: "OTP expired or invalid session" });
+      if (!signup || Date.now() > signup.expires) {
+        pendingSignups.delete(sessionId);
+        return res.status(400).json({ message: "This code has expired. Please go back and ask for a new one." });
       }
-
-      // Verify phone OTP
-      if (sessionData.otp !== phoneOTP) {
-        console.log('OTP mismatch');
-        return res.status(400).json({ message: "Invalid phone OTP" });
-      }
-
-      // Verify email OTP if email was provided
-      if (sessionData.userData.email) {
-        const emailSessionData = otpStorage.get(`${sessionId}_email`);
-        if (!emailSessionData || emailSessionData.otp !== emailOTP) {
-          return res.status(400).json({ message: "Invalid email OTP" });
+      if (signup.code !== code) {
+        signup.triesLeft -= 1;
+        if (signup.triesLeft <= 0) {
+          pendingSignups.delete(sessionId);
+          return res.status(400).json({ message: "Too many wrong codes. Please go back and ask for a new one." });
         }
+        return res.status(400).json({ message: "That code is not right. Please try again." });
       }
 
-      // Create user
-      const hashedPassword = await bcrypt.hash(sessionData.userData.password, 10);
-      const userData: any = {
-        name: sessionData.userData.name,
-        phone: sessionData.userData.phone,
-        password: hashedPassword,
-        role: sessionData.userData.role,
-      };
-
-      // Only include email if it was provided
-      if (sessionData.userData.email) {
-        userData.email = sessionData.userData.email;
-      }
-
-      const user = await storage.createUser(userData);
-
-      // Clean up OTP storage
-      otpStorage.delete(sessionId);
-      if (sessionData.userData.email) {
-        otpStorage.delete(`${sessionId}_email`);
-      }
-
-      const token = jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" });
-
-      res.json({
-        token,
-        user: {
-          id: user.id,
-          email: user.email,
-          phone: user.phone,
-          name: user.name,
-          role: user.role,
-        },
-      });
+      pendingSignups.delete(sessionId);
+      const user = await storage.createUser(signup.user as any);
+      res.json(loginResponse(user));
     } catch (error: any) {
       res.status(400).json({ message: error.message || "Verification failed" });
     }
   });
 
-  // Resend OTP
+  // Send a new code
   app.post("/api/auth/resend-otp", async (req, res) => {
     try {
-      const { sessionId, type } = req.body; // type: 'phone' or 'email'
-
-      const sessionData = otpStorage.get(sessionId);
-      if (!sessionData || Date.now() > sessionData.expires) {
-        return res.status(400).json({ message: "Session expired" });
+      const signup = pendingSignups.get(req.body.sessionId);
+      if (!signup || Date.now() > signup.expires) {
+        return res.status(400).json({ message: "This sign-up has expired. Please go back and start again." });
+      }
+      if (Date.now() - signup.sentAt < RESEND_AFTER) {
+        return res.status(429).json({ message: "Please wait a minute before asking for another code." });
       }
 
-      const newOTP = generateOTP();
-
-      if (type === 'phone') {
-        await sendSMS(sessionData.userData.phone, newOTP);
-        otpStorage.set(sessionId, {
-          ...sessionData,
-          otp: newOTP,
-          expires: Date.now() + otpExpiryTime
-        });
-      } else if (type === 'email' && sessionData.userData.email) {
-        await sendEmail(sessionData.userData.email, newOTP);
-        otpStorage.set(`${sessionId}_email`, {
-          otp: newOTP,
-          expires: Date.now() + otpExpiryTime,
-          userData: null
-        });
-      } else {
-        return res.status(400).json({ message: "Invalid resend type" });
-      }
-
-      res.json({ message: "OTP resent successfully" });
+      const code = newCode();
+      const now = Date.now();
+      Object.assign(signup, { code, expires: now + CODE_LIFETIME, sentAt: now });
+      await sendCode(signup.user.email, code);
+      res.json({ message: "Code sent" });
     } catch (error: any) {
-      res.status(400).json({ message: error.message || "Failed to resend OTP" });
-    }
-  });
-
-  // Legacy registration endpoint (for backward compatibility)
-  app.post("/api/auth/register", async (req, res) => {
-    try {
-      const validatedData = req.body;
-
-      // For backward compatibility, allow registration without OTP for now
-      // In production, this should be removed or require admin approval
-      const existingUser = await storage.getUserByPhone(validatedData.phone);
-      if (existingUser) {
-        return res.status(400).json({ message: "Phone number already registered" });
-      }
-
-      if (validatedData.email) {
-        const existingUserByEmail = await storage.getUserByEmail(validatedData.email);
-        if (existingUserByEmail) {
-          return res.status(400).json({ message: "Email already registered" });
-        }
-      }
-
-      const hashedPassword = await bcrypt.hash(validatedData.password, 10);
-      const user = await storage.createUser({
-        ...validatedData,
-        password: hashedPassword,
-        role: signupRole(validatedData.role),
-      });
-
-      const token = jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" });
-
-      res.json({
-        token,
-        user: {
-          id: user.id,
-          email: user.email,
-          phone: user.phone,
-          name: user.name,
-          role: user.role,
-        },
-      });
-    } catch (error: any) {
-      res.status(400).json({ message: error.message || "Registration failed" });
+      res.status(400).json({ message: error.message || "Failed to send the code" });
     }
   });
 
@@ -415,18 +319,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(401).json({ message: "Invalid credentials" });
       }
 
-      const token = jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" });
-
-      res.json({
-        token,
-        user: {
-          id: user.id,
-          email: user.email,
-          phone: user.phone,
-          name: user.name,
-          role: user.role,
-        },
-      });
+      res.json(loginResponse(user));
     } catch (error: any) {
       res.status(400).json({ message: error.message || "Login failed" });
     }
@@ -543,7 +436,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/rooms", authMiddleware, upload.array('images', 6), async (req: any, res) => {
+  // Owners send a room request instead, which an admin approves
+  app.post("/api/rooms", adminMiddleware, uploadImages, async (req: any, res) => {
     try {
       const { title, description, price, location, type, gender, amenities } = req.body;
       const files = req.files as Express.Multer.File[];
@@ -552,23 +446,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "Please upload between 3 and 6 images" });
       }
 
-      // Generate room ID first
-      const roomId = randomUUID();
-
-      // Move images to correct folder with room ID
-      const roomFolder = path.join(process.cwd(), 'client/public/rooms', roomId);
-      fs.mkdirSync(roomFolder, { recursive: true });
-
-      const imageUrls: string[] = [];
-
-      for (const file of files) {
-        const oldPath = file.path;
-        const newFilename = `image-${Date.now()}-${Math.round(Math.random() * 1E9)}${path.extname(file.originalname)}`;
-        const newPath = path.join(roomFolder, newFilename);
-
-        fs.renameSync(oldPath, newPath);
-        imageUrls.push(`/rooms/${roomId}/${newFilename}`);
-      }
+      const imageUrls = await saveImages("rooms", files);
 
       const roomData = {
         title,
@@ -587,11 +465,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(room);
     } catch (error: any) {
       console.error('Error creating room:', error);
-      res.status(500).json({ message: error.message || "Failed to create room" });
+      res.status(error.status || 500).json({ message: error.message || "Failed to create room" });
     }
   });
 
-  app.post("/api/roomrequests", authMiddleware, upload.array('images', 6), async (req: any, res) => {
+  app.post("/api/roomrequests", authMiddleware, uploadImages, async (req: any, res) => {
     try {
       const { title, description, price, location, type, gender, amenities } = req.body;
       const files = req.files as Express.Multer.File[];
@@ -610,23 +488,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "You already have a pending room request. Please wait for it to be processed before submitting another one." });
       }
 
-      // Generate request ID first
-      const requestId = randomUUID();
-
-      // Move images to correct folder with request ID
-      const requestFolder = path.join(process.cwd(), 'client/public/roomrequests', requestId);
-      fs.mkdirSync(requestFolder, { recursive: true });
-
-      const imageUrls: string[] = [];
-
-      for (const file of files) {
-        const oldPath = file.path;
-        const newFilename = `image-${Date.now()}-${Math.round(Math.random() * 1E9)}${path.extname(file.originalname)}`;
-        const newPath = path.join(requestFolder, newFilename);
-
-        fs.renameSync(oldPath, newPath);
-        imageUrls.push(`/roomrequests/${requestId}/${newFilename}`);
-      }
+      const imageUrls = await saveImages("roomrequests", files);
 
       const roomRequestData = {
         title,
@@ -644,7 +506,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(roomRequest);
     } catch (error: any) {
       console.error('Error creating room request:', error);
-      res.status(500).json({ message: error.message || "Failed to create room request" });
+      res.status(error.status || 500).json({ message: error.message || "Failed to create room request" });
     }
   });
 
@@ -785,6 +647,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (!deletedRoom) {
           return res.status(404).json({ message: "Room not found" });
         }
+        await deleteImages(deletedRoom.imageUrls);
         res.json({ message: "Room deleted successfully" });
       } else {
         const success = (storage as any).rooms.delete(req.params.id);
@@ -967,6 +830,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       } else if (status === 'rejected') {
         // Delete the rejected room request from database
         await storage.deleteRoomRequest(req.params.id);
+        await deleteImages(roomRequest.imageUrls);
       }
 
       res.json(roomRequest);

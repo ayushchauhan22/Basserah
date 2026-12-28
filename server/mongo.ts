@@ -119,6 +119,18 @@ export const roomRequestSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Uploaded photos, see images.ts
+const imageSchema = new mongoose.Schema(
+  {
+    path: { type: String, required: true, unique: true },
+    contentType: { type: String, required: true },
+    size: { type: Number, required: true, index: true },
+    data: { type: Buffer, required: true },
+  },
+  { timestamps: true }
+);
+export const ImageModel = mongoose.models.Image || mongoose.model("Image", imageSchema);
+
 // Override the default User model to use our schema
 if (mongoose.models.User) {
   mongoose.deleteModel('User');
