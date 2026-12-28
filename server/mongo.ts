@@ -15,8 +15,7 @@ export async function connectMongo() {
       // Give the driver more time to discover the Atlas topology in case of DNS/VPN delays
       serverSelectionTimeoutMS: 30000,
       socketTimeoutMS: 60000,
-      // Ensure TLS is enabled for Atlas SRV URIs
-      tls: true,
+      // TLS is switched on by the address itself (mongodb+srv://), so a local MongoDB works too
       // Force IPv4 which can help when VPN/DNS returns IPv6 that isn't routable
       family: 4,
     });

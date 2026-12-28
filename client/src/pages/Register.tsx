@@ -57,6 +57,13 @@ export default function Register() {
       return await response.json();
     },
     onSuccess: (data: any) => {
+      // The server skips the code step when it has no way to send codes
+      if (data.token) {
+        login(data.token, data.user);
+        toast({ title: "Account created!", description: "Welcome to Baseraa." });
+        setLocation("/");
+        return;
+      }
       setSessionId(data.sessionId);
       setRequiresEmailOTP(data.requiresEmailOTP);
       setStep('otp');

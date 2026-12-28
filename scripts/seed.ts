@@ -1,7 +1,8 @@
 import * as dotenv from 'dotenv';
 import { randomUUID } from 'crypto';
 import mongoose from 'mongoose';
-import { connectMongo, RoomModel, ReviewModel } from '../server/mongo';
+import bcrypt from 'bcryptjs';
+import { RoomModel, ReviewModel, UserModel } from '../server/mongo';
 
 dotenv.config();
 
@@ -16,9 +17,26 @@ async function main() {
     maxPoolSize: 10,
     serverSelectionTimeoutMS: 30000,
     socketTimeoutMS: 60000,
-    tls: true,
     family: 4,
   });
+
+  // The first admin. Sign-up can only create tenants and owners.
+  const { ADMIN_EMAIL, ADMIN_PHONE, ADMIN_PASSWORD } = process.env;
+  if (ADMIN_EMAIL && ADMIN_PHONE && ADMIN_PASSWORD) {
+    if (await UserModel.exists({ email: ADMIN_EMAIL })) {
+      console.log('Admin already present');
+    } else {
+      await UserModel.create({
+        id: randomUUID(),
+        name: 'Admin',
+        email: ADMIN_EMAIL,
+        phone: ADMIN_PHONE,
+        password: await bcrypt.hash(ADMIN_PASSWORD, 10),
+        role: 'admin',
+      });
+      console.log('Admin added');
+    }
+  }
 
   const existingRooms = await RoomModel.countDocuments();
   console.log('Existing rooms count:', existingRooms);
@@ -32,7 +50,7 @@ async function main() {
         type: 'Single',
         gender: 'Any',
         amenities: ['WiFi', 'Meals Included', 'Laundry'],
-        imageUrls: ['/attached_assets/generated_images/Budget_PG_room_14ed92e2.png'],
+        imageUrls: ['/generated_images/Budget_PG_room_14ed92e2.png'],
         available: true,
         rating: 4,
       },
@@ -44,13 +62,13 @@ async function main() {
         type: 'Shared',
         gender: 'Any',
         amenities: ['WiFi', 'Security', 'Gym'],
-        imageUrls: ['/attached_assets/generated_images/Deluxe_room_with_balcony_c9668927.png'],
+        imageUrls: ['/generated_images/Deluxe_room_with_balcony_c9668927.png'],
         available: true,
         rating: 5,
       },
     ];
 
-    await RoomModel.insertMany(rooms);
+    await RoomModel.insertMany(rooms.map((room) => ({ id: randomUUID(), ...room })));
     console.log('Seeded rooms');
   } else {
     console.log('Rooms already present, skipping seeding rooms.');
@@ -77,7 +95,7 @@ async function main() {
           createdAt: new Date(),
         },
       ];
-      await ReviewModel.insertMany(reviews);
+      await ReviewModel.insertMany(reviews.map((review) => ({ id: randomUUID(), ...review })));
       console.log('Seeded reviews');
     } else {
       console.log('No room found to attach reviews to');

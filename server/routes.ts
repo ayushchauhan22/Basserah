@@ -22,7 +22,6 @@ function generateOTP(): string {
 
 // SMS service using Firebase (built-in SMS verification)
 async function sendSMS(phone: string, otp: string): Promise<void> {
-  console.log(`ℹ️ SMS sent to ${phone}: Your OTP is ${otp}`);
   console.log('ℹ️  SMS handled by Firebase Authentication');
 }
 
@@ -31,6 +30,12 @@ async function sendEmail(email: string, otp: string): Promise<void> {
   const { sendOTPEmail } = await import("./emailService");
   await sendOTPEmail(email, otp);
 }
+
+// Only these two can be chosen at sign-up. Admins are added with "npm run seed".
+const signupRole = (role: unknown) => (role === 'owner' ? 'owner' : 'tenant');
+
+// Codes need an e-mail/SMS provider. Without one nobody would receive a code, so sign-up finishes directly.
+const OTP_ENABLED = process.env.OTP_ENABLED === 'true';
 
 const JWT_SECRET = process.env.SESSION_SECRET || process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -192,6 +197,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
+      if (!OTP_ENABLED) {
+        const user = await storage.createUser({
+          name,
+          phone,
+          ...(email ? { email } : {}),
+          password: await bcrypt.hash(password, 10),
+          role: signupRole(role),
+        } as any);
+        const token = jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" });
+        return res.json({
+          token,
+          user: { id: user.id, email: user.email, phone: user.phone, name: user.name, role: user.role },
+        });
+      }
+
       // Generate OTPs
       const phoneOTP = generateOTP();
       const emailOTP = email ? generateOTP() : null;
@@ -201,7 +221,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       otpStorage.set(sessionId, {
         otp: phoneOTP,
         expires: Date.now() + otpExpiryTime,
-        userData: { name, email, phone, password, role: role || 'tenant' }
+        userData: { name, email, phone, password, role: signupRole(role) }
       });
 
       // Send OTPs
@@ -230,19 +250,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { sessionId, phoneOTP, emailOTP } = req.body;
 
-      console.log('Verify OTP request:', { sessionId, phoneOTP, emailOTP });
-      console.log('OTP Storage size:', otpStorage.size);
-      console.log('OTP Storage keys:', Array.from(otpStorage.keys()));
-
       const sessionData = otpStorage.get(sessionId);
-      console.log('Session data found:', sessionData);
 
       if (!sessionData || Date.now() > sessionData.expires) {
         console.log('Session expired or not found');
         return res.status(400).json({ message: "OTP expired or invalid session" });
       }
-
-      console.log('Stored OTP:', sessionData.otp, 'Received OTP:', phoneOTP);
 
       // Verify phone OTP
       if (sessionData.otp !== phoneOTP) {
@@ -356,7 +369,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const user = await storage.createUser({
         ...validatedData,
         password: hashedPassword,
-        role: validatedData.role || 'tenant',
+        role: signupRole(validatedData.role),
       });
 
       const token = jwt.sign({ userId: user.id }, JWT_SECRET as string, { expiresIn: "7d" });
@@ -382,6 +395,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       if (!identifier || !password) {
         return res.status(400).json({ message: "Identifier and password are required" });
+      }
+      if (typeof identifier !== "string" || typeof password !== "string") {
+        return res.status(401).json({ message: "Invalid credentials" });
       }
 
       // Try to find user by email first, then by phone
